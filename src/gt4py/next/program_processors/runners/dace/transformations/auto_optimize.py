@@ -849,6 +849,8 @@ def _gt_auto_process_top_level_maps_ben(
     inline(get_edges_from_access("gtir_tmp_126"))
     inline(get_edges_from_access("gtir_tmp_155"))
 
+    gtx_transformations.gt_inline_broadcast_intermediates(sdfg)
+
     # seems to be needed here
     sdfg.to_json(hash=False)
 

@@ -610,7 +610,7 @@ def test_dace_symbol_shadowing():
 def test_compute_velocity_advection_in_corrector_step():
 
 
-    sdfg = dace.SDFG.from_file("../icon4py/sdfgs/compute_velocity_advection_in_corrector_step/compute_velocity_advection_in_corrector_step_after_pointwise_fusion.sdfgz")
+    sdfg = dace.SDFG.from_file("./compute_velocity_advection_in_corrector_step_after_pointwise_fusion.sdfgz")
     sdfg.validate()
 
     # FIXME(benweb): doesn't work if metric collection is enabled, because it will insert a new start state before
@@ -637,6 +637,8 @@ def test_compute_velocity_advection_in_corrector_step():
     inline(get_edges_from_access("gtir_tmp_126"))
     inline(get_edges_from_access("gtir_tmp_155"))
 
+    gtx_transformations.gt_inline_constant_broadcasts(sdfg)
+
     # seems to be needed here
     sdfg.to_json(hash=False)
 
@@ -648,7 +650,7 @@ def test_compute_velocity_advection_in_corrector_step():
     )
     sdfg.validate()
 
-    sdfg.save("../icon4py/sdfgs/compute_velocity_advection_in_corrector_step/compute_velocity_advection_in_corrector_step_after_inlining.sdfgz")
+    sdfg.save("./compute_velocity_advection_in_corrector_step_after_inlining.sdfgz")
 
     return # below the attempts to get `horizontal_map_extending_range_fusion` working
 

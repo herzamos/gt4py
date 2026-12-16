@@ -829,13 +829,59 @@ def _gt_auto_process_top_level_maps_ben(
 
     state = sdfg.start_block
 
+    def move_literals_into_producer(access):
+        # We need to move the tasklet that initializes the value that is then broadcasted ot the whole map 
+        # into the map, so that when we inline the map this node is included
+        data = next(filter(lambda node: node.label == access, state.nodes()))
+        producer_entry = state.entry_node(state.in_edges(data)[0].src)
+        move_tasklet = gtx_transformations.GT4PyMoveTaskletIntoMap
+        for iedge in list(state.in_edges(producer_entry)):
+            scalar_node = iedge.src
+            if not (
+                isinstance(scalar_node, dace_nodes.AccessNode)
+                and state.in_degree(scalar_node) == 1
+                and isinstance(state.in_edges(scalar_node)[0].src, dace_nodes.Tasklet)
+            ):
+                continue
+            candidate = move_tasklet(uids=gtx_utils.IDGeneratorPool())
+            candidate.setup_match(
+                sdfg,
+                sdfg.cfg_id,
+                sdfg.node_id(state),
+                {
+                    move_tasklet.tasklet: state.node_id(state.in_edges(scalar_node)[0].src),
+                    move_tasklet.access_node: state.node_id(scalar_node),
+                    move_tasklet.map_entry: state.node_id(producer_entry),
+                },
+                0,
+            )
+            if candidate.can_be_applied(state, 0, sdfg):
+                candidate.apply(state, sdfg)
+
+    def fuse_into_consumer(access):
+        # For a non transient broadcast: fuse its producer into its only
+        #  consumer. `MapFusionVertical` recreates it as an output of the fused Map.
+        data = next(filter(lambda node: node.label == access, state.nodes()))
+        assert 1 == len(state.in_edges(data)) and 1 == len(state.out_edges(data))
+        gtx_transformations.MapFusionVertical.apply_to(
+            sdfg,
+            verify=True,
+            first_map_exit=state.in_edges(data)[0].src,
+            array=data,
+            second_map_entry=state.out_edges(data)[0].dst,
+        )
+        sdfg.validate()
+
     def get_edges_from_access(access):
         data = next(filter(lambda node: node.label == access, state.nodes()))
         edge_to_map = state.out_edges(data)
-        assert 1 == len(edge_to_map)
         assert 1 == len(state.in_edges(data))
-        consumer_entry = edge_to_map[0].dst
-        return filter(lambda edge: edge.data.data == access, state.out_edges(consumer_entry))
+        return [
+            edge
+            for oedge in edge_to_map
+            for edge in state.out_edges(oedge.dst)
+            if edge.data.data == access
+        ]
 
     def inline(edges_to_replace):
         for e in edges_to_replace:
@@ -844,12 +890,23 @@ def _gt_auto_process_top_level_maps_ben(
             )
             sdfg.validate()
 
-    # inline(get_edges_from_access("gtir_tmp_101")) # this one is probably too much
+    def inline_structured(edges_to_replace):
+            # Same as `inline()` but for plain (structured) reads such as `A[i, k]`. 
+            for e in edges_to_replace:
+                gtx_transformations.inline_fuser.inline_dataflow_into_map(
+                    sdfg, state, e
+                )
+                sdfg.validate()
+
+    # inline(get_edges_from_access("gtir_tmp_101"))
     inline(get_edges_from_access("gtir_tmp_161"))
     inline(get_edges_from_access("gtir_tmp_126"))
     inline(get_edges_from_access("gtir_tmp_155"))
 
-    gtx_transformations.gt_inline_broadcast_intermediates(sdfg)
+    move_literals_into_producer("gtir_tmp_4")
+    inline_structured(get_edges_from_access("gtir_tmp_4"))
+    move_literals_into_producer("vertical_cfl")
+    fuse_into_consumer("vertical_cfl")
 
     # seems to be needed here
     sdfg.to_json(hash=False)
@@ -860,6 +917,7 @@ def _gt_auto_process_top_level_maps_ben(
         run_simplify=True, # FIXME(benweb): I don't think this should be necessary
         validate=False,
     )
+
     sdfg.validate()
     ###########################################################################################
     # End Ben's SDFG hand hacking 😬

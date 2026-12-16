@@ -13,7 +13,10 @@ import copy
 
 from dace.sdfg import nodes as dace_nodes, graph as dace_graph
 from dace import data as dace_data, subsets as dace_sbs
-from dace.transformation import dataflow as dace_dftrafo
+from dace.transformation import dataflow as dace_dftrafo, interstate as dace_interstate, pass_pipeline as dace_ppl
+from dace.transformation.passes import analysis as dace_analysis
+
+from gt4py.next import common as gtx_common, utils as gtx_utils
 
 from gt4py.next.program_processors.runners.dace import (
     transformations as gtx_transformations,
@@ -617,13 +620,62 @@ def test_compute_velocity_advection_in_corrector_step():
     state = sdfg.start_block
     validate_all = False
 
+    def move_literals_into_producer(access):
+        data = next(filter(lambda node: node.label == access, state.nodes()))
+        producer_entry = state.entry_node(state.in_edges(data)[0].src)
+        move_tasklet = gtx_transformations.GT4PyMoveTaskletIntoMap
+        for iedge in list(state.in_edges(producer_entry)):
+            scalar_node = iedge.src
+            if not (
+                isinstance(scalar_node, dace_nodes.AccessNode)
+                and state.in_degree(scalar_node) == 1
+                and isinstance(state.in_edges(scalar_node)[0].src, dace_nodes.Tasklet)
+            ):
+                continue
+            candidate = move_tasklet(uids=gtx_utils.IDGeneratorPool())
+            candidate.setup_match(
+                sdfg,
+                sdfg.cfg_id,
+                sdfg.node_id(state),
+                {
+                    move_tasklet.tasklet: state.node_id(state.in_edges(scalar_node)[0].src),
+                    move_tasklet.access_node: state.node_id(scalar_node),
+                    move_tasklet.map_entry: state.node_id(producer_entry),
+                },
+                0,
+            )
+            if candidate.can_be_applied(state, 0, sdfg):
+                candidate.apply(state, sdfg)
+
+    def inline_structured(edges_to_replace):
+        for e in edges_to_replace:
+            result = gtx_transformations.inline_fuser.inline_dataflow_into_map(sdfg, state, e)
+            assert result is not None
+            dace_interstate.InlineSDFG.apply_to(sdfg, verify=True, nested_sdfg=result[0])
+            sdfg.validate()
+
+    def fuse_into_consumer(access):
+        data = next(filter(lambda node: node.label == access, state.nodes()))
+        assert 1 == len(state.in_edges(data)) and 1 == len(state.out_edges(data))
+        gtx_transformations.MapFusionVertical.apply_to(
+            sdfg,
+            verify=True,
+            first_map_exit=state.in_edges(data)[0].src,
+            array=data,
+            second_map_entry=state.out_edges(data)[0].dst,
+        )
+        sdfg.validate()
+
     def get_edges_from_access(access):
         data = next(filter(lambda node: node.label == access, state.nodes()))
         edge_to_map = state.out_edges(data)
-        assert 1 == len(edge_to_map)
         assert 1 == len(state.in_edges(data))
-        consumer_entry = edge_to_map[0].dst
-        return filter(lambda edge: edge.data.data == access, state.out_edges(consumer_entry))
+        return [
+            edge
+            for oedge in edge_to_map
+            for edge in state.out_edges(oedge.dst)
+            if edge.data.data == access
+        ]
 
     def inline(edges_to_replace):
         for e in edges_to_replace:
@@ -637,7 +689,10 @@ def test_compute_velocity_advection_in_corrector_step():
     inline(get_edges_from_access("gtir_tmp_126"))
     inline(get_edges_from_access("gtir_tmp_155"))
 
-    gtx_transformations.gt_inline_constant_broadcasts(sdfg)
+    move_literals_into_producer("gtir_tmp_4")
+    inline_structured(get_edges_from_access("gtir_tmp_4"))
+    move_literals_into_producer("vertical_cfl")
+    fuse_into_consumer("vertical_cfl")
 
     # seems to be needed here
     sdfg.to_json(hash=False)
@@ -648,6 +703,15 @@ def test_compute_velocity_advection_in_corrector_step():
         run_simplify=True, # FIXME(benweb): I don't think this should be necessary
         validate=False,
     )
+
+        # Simplify turns replicated copy Tasklets into scalar-to-scalar copies.
+    sdfg.apply_transformations_repeated(
+        gtx_transformations.RemoveScalarCopies(
+            single_use_data=dace_analysis.FindSingleUseData().apply_pass(sdfg, None),
+        ),
+        validate=False,
+    )
+
     sdfg.validate()
 
     sdfg.save("./compute_velocity_advection_in_corrector_step_after_inlining.sdfgz")

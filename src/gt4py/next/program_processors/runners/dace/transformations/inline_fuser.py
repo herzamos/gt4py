@@ -996,6 +996,17 @@ def _insert_nested_sdfg(
     )
 
     offset = _compute_offset(edge_to_replace, second_map_entry.map.params)
+
+    # NOTE: `_populate_nested_sdfg()` always creates a single element output (one
+    #   value per consumer iteration), so the replacing read must address that
+    #   buffer, not the original N-D subset of the intermediate.
+    outer_output_desc = sdfg.arrays[outer_output_name]
+    if outer_output_desc.total_size == 1:
+        assert edge_to_replace.data.src_subset.num_elements() == 1
+        replacing_subset = dace_sbs.Range.from_array(outer_output_desc)
+    else:
+        replacing_subset = edge_to_replace.data.src_subset.offset_new(offset, negative=True)
+
     replaced_edge = state.add_edge(
         outer_output_node,
         None,
@@ -1003,7 +1014,7 @@ def _insert_nested_sdfg(
         edge_to_replace.dst_conn,
         dace.Memlet(
             data=outer_output_name,
-            subset=edge_to_replace.data.src_subset.offset_new(offset, negative=True),
+            subset=replacing_subset,
             other_subset=copy.deepcopy(edge_to_replace.data.get_dst_subset(edge_to_replace, state)),
         ),
     )
@@ -1146,6 +1157,12 @@ def _populate_nested_sdfg(
                 #  nested SDFG. We will handle it later during the output nodes, thus
                 #  there is nothing to do.
                 assert src_node in nodes_to_replicate
+                continue
+
+            if iedge.data.is_empty():
+                # Empty Memlets only bind input-less nodes (e.g. `out = False`) into the
+                #  Map scope; inside the nested SDFG this is not needed.
+                assert src_node is first_map_entry
                 continue
 
             # If we are here then we have a connection from the MapEntry node. Thus

@@ -918,6 +918,19 @@ def _gt_auto_process_top_level_maps_ben(
         validate=False,
     )
 
+    state = sdfg.start_block  # Simplify might have replaced the state.
+
+    def get_map(label):
+        return next(
+            node
+            for node in state.nodes()
+            if isinstance(node, dace_nodes.MapEntry) and node.label.startswith(label)
+        )
+
+    fused_map = gtx_transformations.horizontal_map_extending_range_fusion(
+        sdfg, state, get_map("map_57_fieldop"), get_map("map_54_fieldop")
+    )
+
     sdfg.validate()
     ###########################################################################################
     # End Ben's SDFG hand hacking 😬

@@ -712,6 +712,19 @@ def test_compute_velocity_advection_in_corrector_step():
         validate=False,
     )
 
+    
+
+    def get_map(label):
+        return next(
+            node
+            for node in state.nodes()
+            if isinstance(node, dace_nodes.MapEntry) and node.label.startswith(label)
+        )
+    
+    gtx_transformations.horizontal_map_extending_range_fusion(
+        sdfg, state, get_map("map_57_fieldop"), get_map("map_54_fieldop")
+    )
+
     sdfg.validate()
 
     sdfg.save("./compute_velocity_advection_in_corrector_step_after_inlining.sdfgz")

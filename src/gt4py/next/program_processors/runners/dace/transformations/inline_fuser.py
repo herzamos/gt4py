@@ -16,7 +16,9 @@ import ast as pyast
 import dace
 import sympy
 from dace import data as dace_data, subsets as dace_sbs, symbolic as dace_sym
-from dace.sdfg import graph as dace_graph, nodes as dace_nodes
+from dace.sdfg import graph as dace_graph, nodes as dace_nodes, propagation as dace_propagation
+from dace.transformation import helpers as dace_helpers, dataflow as dace_dataflow
+
 from ordered_set import OrderedSet
 
 from gt4py.next.program_processors.runners.dace import (
@@ -1478,68 +1480,146 @@ def _compute_offset(
     return offset
 
 
+def _get_extended_range_and_condition(
+        map1: dace_nodes.Map, map2: dace_nodes.Map
+) -> Optional[tuple[dace_sbs.Range, str, str]]:
+    if map1.params != map2.params:
+        return None
+
+    differing_dims = [i for i, (r1, r2) in enumerate(zip(map1.range, map2.range)) if r1 != r2]
+    # TODO(amherz): Maybe it's okay if both dimensions differ if we have a good heuristic
+    #   to select the two maps? Something like same inputs?
+    if len(differing_dims) != 1:
+        return None
+    dim = differing_dims[0]
+    param = map1.params[dim]
+    (start1, end1, step1), (start2, end2, step2) = map1.range[dim], map2.range[dim]
+    # FIXME(amherz): Here probably it's okay to have step sizes > 1 given that they are the same
+    if step1 != 1 or step2 != 1:
+        return None
+
+    # NOTE: end is inclusive in DaCe.
+    # FIXME(amherz): maaaaaaaaaybe it's okay if the maps differ by more than one?
+    #     We would need multiple (2?) if's and conditions then tho.
+    #     Maybe we could even have overlapping ranges
+    if (start1 - end2 == 1) == True:  # noqa: E712 [true-false-comparison]
+        extended, condition = (start2, end1, 1), f"{param} >= {dace_sym.symstr(start1)}"
+    elif (start2 - end1 == 1) == True:  # noqa: E712 [true-false-comparison]
+        extended, condition = (start1, end2, 1), f"{param} <= {dace_sym.symstr(end1)}"
+    else:
+        return None
+
+    if start1 == end1:
+        condition = f"{param} == {dace_sym.symstr(start1)}"
+
+    new_range = list(map1.range)
+    new_range[dim] = extended
+    return dace_sbs.Range(new_range), param, condition
+
+
 def horizontal_map_extending_range_fusion(
     sdfg: dace.SDFG,
     state: dace.SDFGState,
     map1: dace_nodes.MapEntry,
     map2: dace_nodes.MapEntry,
-):
+) -> Optional[dace_nodes.MapEntry]:
+    # First we need to collect the updated range and the condition for the if-statement
+    range_and_condition = _get_extended_range_and_condition(map1.map, map2.map)
+    if range_and_condition is None:
+        return None
+    extended_range, param, condition = range_and_condition
 
-    # Plan:
-    # - create if block with condition
-    # - move nodes from both maps into if bloock
-    #   - add arrays and access nodes from maps
-    #   - move nodes
-    #   - what about memlets?
-    #   - connect nodes from original maps to new access nodes
-    # - create new map with extended range
-    # - rewire inputs/outputs inside/outside to new map and if block
+    # We change the range of the two maps, so that we can leverage the normal fusion 
+    #   mechanism to fuse them withotu having to copy their bodies into a new map
+    # Because of this, however, we need to keep track of a few things to undo 
+    #   our changes if anythign goes wrong
+    # NOTE(amherz): DO NOT VALIDATE THE SDFG IN BETWEEN THE FOLLOWING STEPS.
+    old_range1, old_range2 = copy.deepcopy(map1.map.range), copy.deepcopy(map2.map.range)
+    gtx_transformations.map_fusion_utils.update_map_range(map1.map, extended_range)
+    gtx_transformations.map_fusion_utils.update_map_range(map2.map, extended_range)
 
+    fusion = gtx_transformations.MapFusionHorizontal(only_toplevel_maps=True)
+    fusion.setup_match(
+        sdfg=sdfg,
+        cfg_id=state.parent_graph.cfg_id,
+        state_id=state.block_id,
+        subgraph={
+            gtx_transformations.MapFusionHorizontal.first_parallel_map_entry: map1,
+            gtx_transformations.MapFusionHorizontal.second_parallel_map_entry: map2,
+        },
+        expr_index=0,
+        override=True,
+    )
 
-    # create if block
-    nsdfg = dace.SDFG(f"_extending_range_fused_{sdfg.name}_{map1.label}_{map2.label}")
-    if_block = dace.sdfg.state.ConditionalBlock("if_0", sdfg, state)
-    nsdfg.add_node(if_block, is_start_block=True)
+    # FIXME(amherz): I don't really see an alternatvie to this
+    #   I guess maybe we could modify can_be_applied ot ignore the ranges if given a flag,
+    #   so that we could modify the ranges AFTER checking this but before merging.
+    if not fusion.can_be_applied(state, 0, sdfg):
+        gtx_transformations.map_fusion_utils.update_map_range(map1.map, old_range1)
+        gtx_transformations.map_fusion_utils.update_map_range(map2.map, old_range2)
+        return None
 
-    true_cfg = dace.ControlFlowRegion(nsdfg)
-    true_state = true_cfg.add_state()
-    # breakpoint()
-    if_block.add_branch("True", true_cfg)
+    # We need to remember what's in the body of the first map before fusing
+    body1 = OrderedSet(
+        state.scope_subgraph(map1, include_entry=False, include_exit=False).nodes()
+    )
+    name = f"_extending_range_fused_{map1.map.label}_{map2.map.label}"
+    fusion.apply(state, sdfg)
 
-    false_cfg = dace.ControlFlowRegion(nsdfg)
-    false_state = false_cfg.add_state()
-    if_block.add_branch("False", false_cfg)
-
-    # state.add_nested_sdfg(nsdfg, set(), set())
-    nsdfg.view()
-
-    map1_nodes = OrderedSet(state.scope_subgraph(map1, include_entry=False, include_exit=False))
-    map2_nodes = OrderedSet(state.scope_subgraph(map2, include_entry=False, include_exit=False))
-
-    copy_nodes_into_nested_sdfg_state(
+    nsdfg_node = dace_helpers.nest_state_subgraph(
         sdfg,
         state,
-        nsdfg,
-        true_state,
-        map1_nodes,
+        state.scope_subgraph(map1, include_entry=False, include_exit=False),
+        name=name,
     )
-    copy_nodes_into_nested_sdfg_state(
-        sdfg,
-        state,
-        nsdfg,
-        false_state,
-        map2_nodes,
+    nsdfg = nsdfg_node.sdfg
+    fused_state = nsdfg.start_block
+
+    body1_with_outputs = OrderedSet(body1)
+    for node in body1:
+        body1_with_outputs.update(oedge.dst for oedge in fused_state.out_edges(node))
+    then_state = dace_helpers.state_fission(
+        dace_graph.SubgraphView(fused_state, body1_with_outputs), label="then_state"
     )
+    else_state = fused_state
 
-    # create map with extended range
-    assert map1.params == map2.params
-    extended_range = dace_sbs.union(map1.range, map2.range)
+    # We can now remove the nodes and move then into the if block!
+    nsdfg.remove_node(then_state)
+    nsdfg.remove_node(else_state)
+    if_block = dace.sdfg.state.ConditionalBlock("if")
+    nsdfg.add_node(if_block, is_start_block=True, ensure_unique_name=True)
+    for label, branch_condition, branch_state in [
+        ("then_body", condition, then_state),
+        ("else_body", None, else_state),
+    ]:
+        region = dace.sdfg.state.ControlFlowRegion(label, sdfg=nsdfg)
+        region.add_node(branch_state, is_start_block=True)
+        if_block.add_branch(branch_condition, region)
 
-    fused_map = state.add_map(
-        f"fused_{map1.label}_{map2.label}",
-        list(zip(map1.params, extended_range)),
+    # We need to make sure that we add the symbols for `param` and `condition`
+    # to dace symbol table
+    for symbol in {param} | dace.properties.CodeBlock(condition).get_free_symbols():
+        nsdfg_node.symbol_mapping.setdefault(symbol, dace_sym.pystr_to_symbolic(symbol))
+
+    # Cleanup :D
+    sdfg.reset_cfg_list()
+    # Need this to prune unused symbols, `nest_state_subgraph` copies all symbols 
+    # in scope into the new SDFG
+    pruner = dace_dataflow.PruneSymbols()
+    pruner.setup_match(
+        sdfg=sdfg,
+        cfg_id=state.parent_graph.cfg_id,
+        state_id=state.block_id,
+        subgraph={dace_dataflow.PruneSymbols.nsdfg: nsdfg_node},
+        expr_index=0,
+        override=True,
     )
+    if pruner.can_be_applied(state, 0, sdfg):
+        pruner.apply(state, sdfg)
 
+    dace_propagation.propagate_memlets_map_scope(sdfg, state, map1)
+    
+    return map1
 
 
 def copy_nodes_into_nested_sdfg_state(

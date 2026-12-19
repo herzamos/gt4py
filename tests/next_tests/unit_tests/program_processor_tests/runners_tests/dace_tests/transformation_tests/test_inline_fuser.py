@@ -686,31 +686,32 @@ def test_compute_velocity_advection_in_corrector_step():
 
     # inline(get_edges_from_access("gtir_tmp_101"))
     inline(get_edges_from_access("gtir_tmp_161"))
+    sdfg.reset_cfg_list()
     inline(get_edges_from_access("gtir_tmp_126"))
+    sdfg.reset_cfg_list()
     inline(get_edges_from_access("gtir_tmp_155"))
+    sdfg.reset_cfg_list()
 
     move_literals_into_producer("gtir_tmp_4")
+    sdfg.reset_cfg_list()
     inline_structured(get_edges_from_access("gtir_tmp_4"))
+    sdfg.reset_cfg_list()
     move_literals_into_producer("vertical_cfl")
+    sdfg.reset_cfg_list()
     fuse_into_consumer("vertical_cfl")
+    sdfg.reset_cfg_list()
 
     # seems to be needed here
     sdfg.to_json(hash=False)
-
-    gtx_transformations.gt_eliminate_dead_dataflow(
-        sdfg,
-        # run_simplify=False,
-        run_simplify=True, # FIXME(benweb): I don't think this should be necessary
-        validate=False,
-    )
-
-        # Simplify turns replicated copy Tasklets into scalar-to-scalar copies.
+    
+    # Simplify turns replicated copy Tasklets into scalar-to-scalar copies.
     sdfg.apply_transformations_repeated(
         gtx_transformations.RemoveScalarCopies(
             single_use_data=dace_analysis.FindSingleUseData().apply_pass(sdfg, None),
         ),
         validate=False,
     )
+    sdfg.reset_cfg_list()
 
     
 
@@ -724,6 +725,19 @@ def test_compute_velocity_advection_in_corrector_step():
     gtx_transformations.horizontal_map_extending_range_fusion(
         sdfg, state, get_map("map_57_fieldop"), get_map("map_54_fieldop")
     )
+
+    inline(get_edges_from_access("gtir_tmp_135"))
+
+    sdfg.reset_cfg_list()
+
+    gtx_transformations.gt_eliminate_dead_dataflow(
+            sdfg,
+            # run_simplify=False,
+            run_simplify=True, # FIXME(benweb): I don't think this should be necessary
+            validate=False,
+        )
+
+    sdfg.reset_cfg_list()
 
     sdfg.validate()
 

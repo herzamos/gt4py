@@ -1098,6 +1098,9 @@ def _populate_nested_sdfg(
                     raise ValueError("Found multiple connection to the MapExit node.")
                 assert dst_node not in nodes_to_replicate
 
+                # FIXME(amherz): MAybe here scalar woudl also be okay? I think it is also better
+                #   because then transformations like RemoveScalarCopies and TaskletFusion can optimize it,
+                #   right now I think they could struggle
                 output_name, output_desc = nsdfg.add_array(
                     f"__inline_fuser_replacing_{intermediate_node.data}",
                     shape=(1,),
@@ -1509,12 +1512,34 @@ def _get_extended_range_and_condition(
     else:
         return None
 
-    if start1 == end1:
+    if start1 == end1: 
         condition = f"{param} == {dace_sym.symstr(start1)}"
 
     new_range = list(map1.range)
     new_range[dim] = extended
     return dace_sbs.Range(new_range), param, condition
+
+def _merge_write_subsets(
+    subset1: dace_sbs.Range, subset2: dace_sbs.Range, param: str
+) -> Optional[dace_sbs.Range]:
+    """Merges the per-iteration writes of two Maps that split the same work along `param`.
+
+    Where the subsets differ, the one that contains `param` is taken, e.g. `[i, 79]` and
+    `[i, K]` give `[i, K]`.
+    """
+    merged = []
+    for rng1, rng2 in zip(subset1, subset2, strict=True):
+        if rng1 == rng2:
+            merged.append(rng1)
+            continue
+        uses_param = [param in dace_sbs.Range([rng]).free_symbols for rng in (rng1, rng2)]
+        if uses_param == [True, False]:
+            merged.append(rng1)
+        elif uses_param == [False, True]:
+            merged.append(rng2)
+        else:
+            return None
+    return dace_sbs.Range(merged)
 
 
 def horizontal_map_extending_range_fusion(
@@ -1528,6 +1553,30 @@ def horizontal_map_extending_range_fusion(
     if range_and_condition is None:
         return None
     extended_range, param, condition = range_and_condition
+
+    # Per-iteration writes of a map
+    def _writes(map_entry: dace_nodes.MapEntry) -> dict[str, dace_sbs.Range]:
+        return {
+            iedge.data.data: copy.deepcopy(iedge.data.subset)
+            for iedge in state.in_edges(state.exit_node(map_entry))
+            if not iedge.data.is_empty()
+        }
+
+    # FIXME(amherz): nest_state_subgraph behaves a bit weirdly, not sure if it's a bug, but 
+    #   it skips connecting edges with the same name (`if name in reconnected_out: continue`) 
+    #   and since there are two edges to the same memlet (since both branches write to the same 
+    #   memlet before being fused) one is skipped. Maybe they should somehow be merged?
+    # FIXME(amherz): Additionally, fusing the two maps is not working super well since we're changing
+    #   one range to "trick" the transofrmation into working
+    # So we need to manually reshape some edges :D We save these values (`merged_writes`) for later, see 
+    # `propagate_memlets_map_scope` below
+    writes1, writes2 = _writes(map1), _writes(map2)
+    merged_writes: dict[str, dace_sbs.Range] = {}
+    for data in writes1.keys() & writes2.keys():
+        merged = _merge_write_subsets(writes1[data], writes2[data], param)
+        if merged is None:
+            return None
+        merged_writes[data] = merged
 
     # We change the range of the two maps, so that we can leverage the normal fusion 
     #   mechanism to fuse them withotu having to copy their bodies into a new map
@@ -1572,6 +1621,7 @@ def horizontal_map_extending_range_fusion(
         state.scope_subgraph(map1, include_entry=False, include_exit=False),
         name=name,
     )
+
     nsdfg = nsdfg_node.sdfg
     fused_state = nsdfg.start_block
 
@@ -1601,6 +1651,53 @@ def horizontal_map_extending_range_fusion(
     for symbol in {param} | dace.properties.CodeBlock(condition).get_free_symbols():
         nsdfg_node.symbol_mapping.setdefault(symbol, dace_sym.pystr_to_symbolic(symbol))
 
+    # NOTE(amherz): (Maybe this should be a FIXME) This is a bit intricate (maybe a signal that this is the wrong
+    #   approach?): if we try try to inline the nested SDFG, the flow will looke like:
+    #       `nested SDFG -> MapExit`.
+    #   This causes problems, because the inliner "rewires" the connection that writes into
+    #   the MapExit to a one-element buffer (`__inline_fuser_replacing_*`, shape `(1,)`).
+    #   That works for a Tasklet, but will fail for a nested SDFG, because it requires
+    #   that the data descriptor behind a connector is equivalent to the container it is
+    #   connected to.
+    #   The solution is to make the nested SDFG write exactly one element per iteration,
+    #   like a Tasklet would:
+    #       `nested SDFG -> scalar -> MapExit`.
+    for oedge in list(state.out_edges(nsdfg_node)):
+        # NOTE(amherz): We only care about data that is written by both maps, ideally this is all the data. Maybe good heuristic?
+        data = oedge.data.data
+        if data not in merged_writes:
+            continue
+        conn = oedge.src_conn
+        dtype = nsdfg.arrays[conn].dtype
+
+        # We make the connector single-element.
+        nsdfg.remove_data(conn, validate=False)
+        nsdfg.add_scalar(conn, dtype=dtype, transient=False)
+        # Then we set the subset accordingly
+        for nstate in nsdfg.states():
+            for nedge in nstate.edges():
+                if nedge.data.data == conn:
+                    nedge.data.subset = dace_sbs.Range.from_string("0")
+
+        # We route the value through a scalar into the MapExit.
+        tmp_name, _ = sdfg.add_array(
+            f"{name}_{data}", shape=(1,), dtype=dtype, transient=True, find_new_name=True
+        )
+        tmp_node = state.add_access(tmp_name)
+        state.add_edge(nsdfg_node, conn, tmp_node, None, dace.Memlet(f"{tmp_name}[0]"))
+        state.add_edge(
+            tmp_node,
+            None,
+            oedge.dst,
+            oedge.dst_conn,
+            dace.Memlet(
+                data=data,
+                subset=copy.deepcopy(merged_writes[data]),
+                other_subset=dace_sbs.Range.from_string("0"),
+            ),
+        )
+        state.remove_edge(oedge)
+
     # Cleanup :D
     sdfg.reset_cfg_list()
     # Need this to prune unused symbols, `nest_state_subgraph` copies all symbols 
@@ -1617,8 +1714,9 @@ def horizontal_map_extending_range_fusion(
     if pruner.can_be_applied(state, 0, sdfg):
         pruner.apply(state, sdfg)
 
+    # Propagate, this gives the inputs (an doutputs?) of the nested SDFG tight subsets
     dace_propagation.propagate_memlets_map_scope(sdfg, state, map1)
-    
+
     return map1
 
 

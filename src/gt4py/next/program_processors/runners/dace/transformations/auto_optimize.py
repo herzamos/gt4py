@@ -376,7 +376,10 @@ def gt_auto_optimize(
 
         # Process top level Maps
 
-        if sdfg.name == "compute_velocity_advection_in_corrector_step":
+        if sdfg.name == "compute_velocity_advection_in_corrector_step" or \
+            sdfg.name == "vertically_implicit_solver_at_predictor_step" or \
+            sdfg.name == "vertically_implicit_solver_at_corrector_step" or \
+            sdfg.name == "compute_rho_theta_pgrad_and_update_vn":
         # if sdfg.name == "compute_velocity_advection_in_corrector_step" or True:
             sdfg = _gt_auto_process_top_level_maps_ben(
                 sdfg=sdfg,
@@ -898,38 +901,52 @@ def _gt_auto_process_top_level_maps_ben(
                 )
                 sdfg.validate()
 
-    # inline(get_edges_from_access("gtir_tmp_101"))
-    inline(get_edges_from_access("gtir_tmp_161"))
-    inline(get_edges_from_access("gtir_tmp_126"))
-    inline(get_edges_from_access("gtir_tmp_155"))
+    if sdfg.name == "compute_velocity_advection_in_corrector_step":
+        # inline(get_edges_from_access("gtir_tmp_101"))
+        inline(get_edges_from_access("gtir_tmp_161"))
+        sdfg.reset_cfg_list()
+        inline(get_edges_from_access("gtir_tmp_126"))
+        sdfg.reset_cfg_list()
+        inline(get_edges_from_access("gtir_tmp_155"))
+        sdfg.reset_cfg_list()
 
-    move_literals_into_producer("gtir_tmp_4")
-    inline_structured(get_edges_from_access("gtir_tmp_4"))
-    move_literals_into_producer("vertical_cfl")
-    fuse_into_consumer("vertical_cfl")
+        move_literals_into_producer("gtir_tmp_4")
+        sdfg.reset_cfg_list()
+        inline_structured(get_edges_from_access("gtir_tmp_4"))
+        sdfg.reset_cfg_list()
+        move_literals_into_producer("vertical_cfl")
+        sdfg.reset_cfg_list()
+        fuse_into_consumer("vertical_cfl")
+        sdfg.reset_cfg_list()
 
-    # seems to be needed here
-    sdfg.to_json(hash=False)
-
-    gtx_transformations.gt_eliminate_dead_dataflow(
-        sdfg,
-        # run_simplify=False,
-        run_simplify=True, # FIXME(benweb): I don't think this should be necessary
-        validate=False,
-    )
-
-    state = sdfg.start_block  # Simplify might have replaced the state.
-
-    def get_map(label):
-        return next(
-            node
-            for node in state.nodes()
-            if isinstance(node, dace_nodes.MapEntry) and node.label.startswith(label)
+        # seems to be needed here
+        sdfg.to_json(hash=False)
+        
+        # Simplify turns replicated copy Tasklets into scalar-to-scalar copies.
+        sdfg.apply_transformations_repeated(
+            gtx_transformations.RemoveScalarCopies(
+                single_use_data=dace_analysis.FindSingleUseData().apply_pass(sdfg, None),
+            ),
+            validate=False,
+        )
+        sdfg.reset_cfg_list()
+        
+        gtx_transformations.horizontal_map_extending_range_fusion(
+            sdfg, state, get_map("map_57_fieldop"), get_map("map_54_fieldop")
         )
 
-    fused_map = gtx_transformations.horizontal_map_extending_range_fusion(
-        sdfg, state, get_map("map_57_fieldop"), get_map("map_54_fieldop")
-    )
+        inline(get_edges_from_access("gtir_tmp_135"))
+
+        sdfg.reset_cfg_list()
+
+        gtx_transformations.gt_eliminate_dead_dataflow(
+                sdfg,
+                # run_simplify=False,
+                run_simplify=True, # FIXME(benweb): I don't think this should be necessary
+                validate=False,
+            )
+
+        sdfg.reset_cfg_list()
 
     sdfg.validate()
     ###########################################################################################
